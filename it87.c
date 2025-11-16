@@ -71,7 +71,11 @@
 #include <linux/dmi.h>
 #include <linux/acpi.h>
 #include <linux/io.h>
+#include <linux/delay.h>
+#include <linux/pci.h>
+#include <linux/processor.h>
 #include "compat.h"
+
 
 #ifndef IT87_DRIVER_VERSION
 #define IT87_DRIVER_VERSION  "<not provided>"
@@ -98,6 +102,13 @@ static struct platform_device *it87_pdev[2];
 
 #define	DEVID	0x20	/* Register: Device ID */
 #define	DEVREV	0x22	/* Register: Device Revision */
+
+#define SMFI_LDN        0x0F /* The device with the SMFI config */
+#define SMFI_LD_ACTIVE  0x30 /* Register: SMFI logical device active */
+
+#define GBT_EC_OFFSET   0x900 /* MMIO offset: GBT EC area */
+#define GBT_EC_ENABLE    0x47 /* Register: GBT EC enabled */
+#define GBT_EC_VERSION   0x00 /* Register: version number */
 
 static inline void __superio_enter(int ioreg)
 {
@@ -155,6 +166,325 @@ static inline void superio_exit(int ioreg, bool noexit)
 	}
 	release_region(ioreg, 2);
 }
+
+struct lpc_bridge_common {
+	bool is_decoded;
+	u32 base;
+	u32 size;
+};
+
+#define AMD_LPC_DECODE_ENABLE 0x48
+#define AMD_LPC_DECODE_ENABLE_LPC  (1<<5)
+#define AMD_LPC_DECODE_ENABLE_ROM1 (1<<3)
+#define AMD_LPC_DECODE_ENABLE_ROM2 (1<<4)
+
+#define AMD_LPC_MEM_RANGE   0x60
+#define AMD_LPC_ROM_RANGE_1 0x68
+#define AMD_LPC_ROM_RANGE_2 0x6C
+
+struct amd_lpc_br_config {
+	u32 decode_enable;
+	u32 lpc_range; /* from (lo << 16) to ((hi << 16) | 0xffff) */
+	u32 rom_range_1;
+	u32 rom_range_2;
+};
+
+struct amd_lpc_br {
+	struct lpc_bridge_common base;
+	struct pci_dev *bridge;
+	struct amd_lpc_br_config original_cfg;
+};
+
+static int __amd_lpc_br_read_cfg(struct amd_lpc_br* self,
+				    struct amd_lpc_br_config* config)
+{
+	int ret = 0;
+
+	ret = pci_read_config_dword(self->bridge, AMD_LPC_DECODE_ENABLE,
+				    &config->decode_enable);
+	if (ret != 0)
+		goto fail;
+
+	ret = pci_read_config_dword(self->bridge, AMD_LPC_MEM_RANGE,
+				    &config->lpc_range);
+	if (ret != 0)
+		goto fail;
+
+	ret = pci_read_config_dword(self->bridge, AMD_LPC_ROM_RANGE_1,
+				    &config->rom_range_1);
+	if (ret != 0)
+		goto fail;
+
+	ret = pci_read_config_dword(self->bridge, AMD_LPC_ROM_RANGE_2,
+				    &config->rom_range_2);
+	if (ret != 0)
+		goto fail;
+
+	return 0;
+
+	fail:
+	return pcibios_err_to_errno(ret);
+}
+
+static int __amd_lpc_br_decode(struct amd_lpc_br *self, u32 base, u16 size)
+{
+	int ret;
+	struct amd_lpc_br_config current_config;
+
+	if (!self->base.is_decoded)
+		pci_cfg_access_lock(self->bridge);
+
+	ret = __amd_lpc_br_read_cfg(self, &current_config);
+	if (ret != 0) {
+		pr_err("AMD LPC bridge config read error %d\n", ret);
+		goto fail;
+	}
+	if (!self->base.is_decoded)
+		self->original_cfg = current_config;
+
+	pr_debug("Want LPC base address %x, size %x\n", base,size);
+	u32 aligned_base = base & ~0xffff;
+	u32 end = base + size - 1;
+	u32 aligned_end = end | 0xffff;
+
+	u32 lpc_from = current_config.lpc_range << 16;
+	u32 lpc_to = (current_config.lpc_range & ~0xffff) | 0xffff;
+
+	u32 rom1_from = current_config.rom_range_1 << 16;
+	u32 rom1_to = (current_config.rom_range_1 & ~0xffff) | 0xffff;
+
+	u32 rom2_from = current_config.rom_range_2 << 16;
+	u32 rom2_to = (current_config.rom_range_2 & ~0xffff) | 0xffff;
+
+	struct amd_lpc_br_config new_cfg = current_config;
+	u32 new_lpc_from = lpc_from;
+	u32 new_lpc_to = lpc_to;
+	u32 new_rom1_from = rom1_from;
+	u32 new_rom1_to = rom1_to;
+	u32 new_rom2_from = rom2_from;
+	u32 new_rom2_to = rom2_to;
+
+
+	if (!(new_cfg.decode_enable & AMD_LPC_DECODE_ENABLE_LPC))
+		pr_debug("Enabling LPC decode\n");
+
+	new_cfg.decode_enable |= AMD_LPC_DECODE_ENABLE_LPC;
+
+	pr_debug("LPC address range: [%#010x, %#010x]\n", lpc_from, lpc_to);
+	pr_debug("ROM1 range from: [%#010x, %#010x]\n", rom1_from, rom1_to);
+	pr_debug("ROM2 range to: [%#010x, %#010x]\n", rom2_from, rom2_to);
+
+	new_lpc_from = aligned_base;
+	new_lpc_to = aligned_end;
+
+	/* The ROM1/ROM2 ranges must not overlap with the LPC range.
+	 * Even if their decoding was not enabled,  */
+
+	if (rom1_from <= end && rom1_to >= base) {
+		pr_debug("Disabling ROM1 decode\n");
+		new_cfg.decode_enable &= ~AMD_LPC_DECODE_ENABLE_ROM1;
+		if (rom1_from >= base) {
+			new_rom1_from = aligned_end + 1;
+			if (new_rom1_to < new_rom1_from)
+				new_rom1_to = new_rom1_from | 0xffff;
+		} else {
+			new_rom1_to = aligned_base - 1;
+		}
+	}
+
+	if (rom2_from <= end && rom2_to >= base) {
+		pr_debug("Disabling ROM2 decode\n");
+		new_cfg.decode_enable &= ~AMD_LPC_DECODE_ENABLE_ROM2;
+		if (rom2_from >= base) {
+			new_rom2_from = aligned_end + 1;
+			if (new_rom2_to < new_rom2_from)
+				new_rom2_to = new_rom2_from | 0xffff;
+		} else {
+			new_rom2_to = aligned_base - 1;
+		}
+	}
+
+	if (new_lpc_from != lpc_from)
+		pr_debug("LPC from: %#010x -> %#010x\n", lpc_from, new_lpc_from);
+	if (new_lpc_to != lpc_to)
+		pr_debug("LPC to: %#010x -> %#010x\n", lpc_to, new_lpc_to);
+	if (new_rom1_from !=rom1_from)
+		pr_debug("ROM1 from: %#010x -> %#010x\n", rom1_from, new_rom1_from);
+	if (new_rom1_to != rom1_to)
+		pr_debug("ROM1 to: %#010x -> %#010x\n", rom1_to, new_rom1_to);
+	if (new_rom2_from != rom2_from)
+		pr_debug("ROM2 from: %#010x -> %#010x\n", rom2_from, new_rom2_from);
+	if (new_rom2_to != rom2_to)
+		pr_debug("ROM2 to: %#010x -> %#010x\n", rom2_to, new_rom2_to);
+
+	new_cfg.lpc_range = (new_lpc_from >> 16) | (new_lpc_to & ~0xffff);
+	new_cfg.rom_range_1 = (new_rom1_from >> 16) | (new_rom1_to & ~0xffff);
+	new_cfg.rom_range_2 = (new_rom2_from >> 16) | (new_rom2_to & ~0xffff);
+
+	if (current_config.lpc_range != new_cfg.lpc_range)
+		ret = pci_write_config_dword(self->bridge, AMD_LPC_MEM_RANGE,
+					     new_cfg.lpc_range);
+	if (ret != 0)
+		goto failwrite;
+
+	if (current_config.rom_range_1 != new_cfg.rom_range_1)
+		ret = pci_write_config_dword(self->bridge, AMD_LPC_ROM_RANGE_1,
+					     new_cfg.rom_range_1);
+	if (ret != 0)
+		goto failwrite;
+
+	if (current_config.lpc_range != new_cfg.rom_range_2)
+		ret = pci_write_config_dword(self->bridge, AMD_LPC_ROM_RANGE_2,
+					     new_cfg.rom_range_2);
+	if (ret != 0)
+		goto failwrite;
+
+	if (current_config.decode_enable != new_cfg.decode_enable)
+		ret = pci_write_config_dword(self->bridge, AMD_LPC_DECODE_ENABLE,
+					     new_cfg.decode_enable);
+	if (ret != 0)
+		goto failwrite;
+
+	self->base.is_decoded = true;
+	self->base.base = new_lpc_from;
+	self->base.size = new_lpc_to - new_lpc_from + 1;
+	return 0;
+
+	failwrite:
+	pr_err("LPC bridge config write error: %d\n", ret);
+	fail:
+	pci_cfg_access_unlock(self->bridge);
+	return pcibios_err_to_errno(ret);
+}
+
+static void __amd_lpc_br_release(struct amd_lpc_br *self)
+{
+	pci_write_config_dword(self->bridge, AMD_LPC_DECODE_ENABLE,
+			       self->original_cfg.decode_enable);
+	pci_write_config_dword(self->bridge, AMD_LPC_MEM_RANGE,
+			       self->original_cfg.lpc_range);
+	pci_write_config_dword(self->bridge, AMD_LPC_ROM_RANGE_1,
+			       self->original_cfg.rom_range_1);
+	pci_write_config_dword(self->bridge, AMD_LPC_ROM_RANGE_2,
+			       self->original_cfg.rom_range_2);
+	pci_cfg_access_unlock(self->bridge);
+	self->base.is_decoded = false;
+	self->base.base = 0;
+	self->base.size = 0;
+}
+
+static struct pci_dev* __amd_find_lpc_br_dev(void)
+{
+	struct pci_dev* dev =
+		pci_get_domain_bus_and_slot(0, 0, PCI_DEVFN(0x14, 3));
+	if (!dev || dev->vendor != 0x1022 || dev->class != 0x060100) {
+		pci_dev_put(dev);
+		return NULL;
+	}
+
+	return dev;
+}
+
+static int __amd_lpc_br_init(struct amd_lpc_br* amd_lpc_br)
+{
+	struct pci_dev* dev = __amd_find_lpc_br_dev();
+	if (!dev)
+		return -ENOENT;
+
+	amd_lpc_br->bridge = dev;
+	int ret = __amd_lpc_br_read_cfg(amd_lpc_br, &amd_lpc_br->original_cfg);
+	if (ret != 0)
+		return ret;
+
+	return 0;
+}
+
+static void __amd_lpc_br_destroy(struct amd_lpc_br* amd_lpc_br)
+{
+	if (amd_lpc_br->bridge)
+		pci_dev_put(amd_lpc_br->bridge);
+}
+
+enum lpc_bridge_type {
+	NONE,
+	AMD
+};
+
+
+struct lpc_bridge {
+	enum lpc_bridge_type type;
+	union {
+		struct lpc_bridge_common c;
+		struct amd_lpc_br __amd;
+	};
+};
+
+static int lpc_br_init(struct lpc_bridge *self)
+{
+	self->c = (struct lpc_bridge_common){0};
+	struct cpuinfo_x86 cpu = cpu_data(0);
+	int ret;
+
+	switch (cpu.x86_vendor) {
+	case X86_VENDOR_AMD:
+		self->type = AMD;
+		ret = __amd_lpc_br_init(&self->__amd);
+		break;
+	default:
+		ret = -ENOENT;
+		break;
+	}
+
+	if (ret != 0)
+		self->type = NONE;
+
+	return ret;
+}
+
+static int lpc_br_decode(struct lpc_bridge *self, u32 base, u16 size)
+{
+	if (self->c.is_decoded && self->c.base > 0 &&
+	    self->c.base <= base &&
+	    self->c.size >= size + (base - self->c.base))
+		return 0;
+
+	switch (self->type) {
+	case AMD:
+		return __amd_lpc_br_decode(&self->__amd, base, size);
+	case NONE:
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static void lpc_br_release(struct lpc_bridge *self)
+{
+	if (!self->c.is_decoded)
+		return;
+
+	switch (self->type) {
+	case AMD:
+		__amd_lpc_br_release(&self->__amd);
+		break;
+	case NONE:
+		break;
+	}
+}
+
+static void lpc_br_destroy(struct lpc_bridge* self)
+{
+	lpc_br_release(self);
+
+	switch(self->type) {
+	case AMD:
+		__amd_lpc_br_destroy(&self->__amd);
+		break;
+	case NONE:
+		break;
+	}
+}
+
 
 /* Logical device 4 registers */
 #define IT8712F_DEVID 0x8712
@@ -393,6 +723,7 @@ struct it87_devices {
 #define FEAT_BANK_SEL		BIT(25)	/* Chip has multi-bank support */
 #define FEAT_11MV_ADC		BIT(26)
 #define FEAT_MMIO		BIT(27)	/* Chip supports MMIO */
+#define FEAT_GBT_EC_MMIO	BIT(28)	/* Gigabyte EC accessible via MMIO */
 
 static const struct it87_devices it87_devices[] = {
 	[it87] = {
@@ -840,6 +1171,7 @@ static const struct it87_devices it87_devices[] = {
 #define has_new_tempmap(data)	((data)->features & FEAT_NEW_TEMPMAP)
 #define has_bank_sel(data)	((data)->features & FEAT_BANK_SEL)
 #define has_mmio(data)		((data)->features & FEAT_MMIO)
+#define has_gbt_ec_mmio(data)	((data)->features & (FEAT_GBT_EC_MMIO))
 
 struct it87_sio_data {
 	enum chips type;
@@ -850,6 +1182,7 @@ struct it87_sio_data {
 	u8 beep_pin;
 	u8 internal;	/* Internal sensors can be labeled */
 	bool need_in7_reroute;
+	bool gbt_ec;
 	/* Features skipped based on config or DMI */
 	u16 skip_in;
 	u8 skip_vid;
@@ -858,6 +1191,8 @@ struct it87_sio_data {
 	u8 skip_temp;
 	u8 smbus_bitmap;
 	u8 ec_special_config;
+	phys_addr_t mmio_addr;
+	u16 mmio_size;
 };
 
 /*
@@ -879,6 +1214,9 @@ struct it87_data {
 	void __iomem *mmio;	/* Remapped MMIO address if available */
 	int (*read)(struct it87_data *, u16);
 	void (*write)(struct it87_data *, u16, u8);
+	phys_addr_t mmio_addr;
+	u16 mmio_size;
+	struct lpc_bridge lpc_br;
 
 	const u8 *REG_FAN;
 	const u8 *REG_FANX;
@@ -941,16 +1279,29 @@ struct it87_data {
 	/* Automatic fan speed control registers */
 	u8 auto_pwm[NUM_AUTO_PWM][4];	/* [nr][3] is hard-coded */
 	s8 auto_temp[NUM_AUTO_PWM][5];	/* [nr][0] is point1_temp_hyst */
+
+	/* Gigabyte EC state */
+	bool manual_pwms_touched;
+	bool gbt_ec_enabled;
 };
 
 /* Board specific settings from DMI matching */
 struct it87_dmi_data {
 	u8 skip_pwm;		/* pwm channels to skip for this board  */
 	bool skip_acpi_res;	/* ignore acpi failures on this board */
+	bool gbt;               /* is gigabyte */
+};
+
+struct it87_dmi_data_change {
+	struct it87_dmi_data d;
+	bool c_skip_pwm;
+	bool c_skip_acpi_res;
+	bool c_gbt;
+	bool final;
 };
 
 /* Global for results from DMI matching, if needed */
-static struct it87_dmi_data *dmi_data;
+static struct it87_dmi_data dmi_data = {0};
 
 static int adc_lsb(const struct it87_data *data, int nr)
 {
@@ -1173,12 +1524,22 @@ static void it87_io_write(struct it87_data *data, u16 reg, u8 value)
 
 static int it87_mmio_read(struct it87_data *data, u16 reg)
 {
-	return readb(data->mmio + reg);
+	bool was_decoded = data->lpc_br.c.is_decoded;
+	lpc_br_decode(&data->lpc_br, data->mmio_addr, data->mmio_size);
+	int ret = ioread8(data->mmio + reg);
+	if (!was_decoded)
+		lpc_br_release(&data->lpc_br);
+	return ret;
 }
 
 static void it87_mmio_write(struct it87_data *data, u16 reg, u8 value)
 {
-	writeb(value, data->mmio + reg);
+	bool was_decoded = data->lpc_br.c.is_decoded;
+	lpc_br_decode(&data->lpc_br, data->mmio_addr, data->mmio_size);
+	iowrite8(value, data->mmio + reg);
+	if (!was_decoded)
+		lpc_br_release(&data->lpc_br);
+
 }
 
 static void it87_update_pwm_ctrl(struct it87_data *data, int nr)
@@ -1237,6 +1598,11 @@ static int it87_lock(struct it87_data *data)
 	int err;
 
 	mutex_lock(&data->update_lock);
+	/* Ensure LPC mem is decoded here only if MMIO is the primary path for
+	 * chip access.  If MMIO is used only to access the extra Gigabyte EC,
+	 * we don't need memory access for the full lock lifetime. */
+	if (mmio && data->mmio && has_mmio(data))
+		lpc_br_decode(&data->lpc_br, data->mmio_addr, data->mmio_size);
 	err = smbus_disable(data);
 	if (err)
 		mutex_unlock(&data->update_lock);
@@ -1247,16 +1613,46 @@ static void it87_unlock(struct it87_data *data)
 {
 	smbus_enable(data);
 	mutex_unlock(&data->update_lock);
+	if (mmio && data->mmio && has_mmio(data))
+		lpc_br_release(&data->lpc_br);
+}
+
+
+static bool it87_read_gbt_ec_enabled(struct it87_data *data, struct device *dev)
+{
+	if (has_gbt_ec_mmio(data) && data->mmio) {
+		return it87_mmio_read(data, GBT_EC_OFFSET + GBT_EC_ENABLE) > 0;
+	}
+
+	return false;
+}
+
+static void it87_write_gbt_ec_enabled(struct it87_data *data, bool enabled,
+				      struct device *dev) {
+	if (has_gbt_ec_mmio(data) && (data->gbt_ec_enabled != enabled) &&
+	    data->mmio) {
+		dev_info(dev, "Gigabyte EC enabled: %d -> %d\n",
+			 data->gbt_ec_enabled,
+			 enabled);
+		it87_mmio_write(data, GBT_EC_OFFSET + GBT_EC_ENABLE, enabled);
+		msleep(500);
+		data->gbt_ec_enabled = enabled;
+	} else {
+		data->gbt_ec_enabled = false;
+	}
 }
 
 static struct it87_data *it87_update_device(struct device *dev)
 {
 	struct it87_data *data = dev_get_drvdata(dev);
 	struct it87_data *ret = data;
+	bool lpc_mem_decoded = data->lpc_br.c.is_decoded;
 	int err;
 	int i;
 
 	mutex_lock(&data->update_lock);
+	if (mmio && data->mmio && (data->features & FEAT_MMIO))
+		lpc_br_decode(&data->lpc_br, data->mmio_addr, data->mmio_size);
 
 	if (time_after(jiffies, data->last_updated + HZ + HZ / 2) ||
 		       !data->valid) {
@@ -1359,12 +1755,17 @@ static struct it87_data *it87_update_device(struct device *dev)
 			 */
 			data->vid &= 0x3f;
 		}
+
+		data->gbt_ec_enabled = it87_read_gbt_ec_enabled(data, dev);
+
 		data->last_updated = jiffies;
 		data->valid = true;
 		smbus_enable(data);
 	}
 unlock:
 	mutex_unlock(&data->update_lock);
+	if (!lpc_mem_decoded)
+		lpc_br_release(&data->lpc_br);
 	return ret;
 }
 
@@ -1980,6 +2381,7 @@ static ssize_t set_pwm_enable(struct device *dev, struct device_attribute *attr,
 			u8 ctrl;
 
 			/* No on/off mode, set maximum pwm value */
+			it87_write_gbt_ec_enabled(data, false, dev);
 			data->pwm_duty[nr] = pwm_to_reg(data, 0xff);
 			data->write(data, IT87_REG_PWM_DUTY[nr],
 				    data->pwm_duty[nr]);
@@ -2008,6 +2410,8 @@ static ssize_t set_pwm_enable(struct device *dev, struct device_attribute *attr,
 			ctrl = (val == 1 ? data->pwm_duty[nr] : 0x80);
 		}
 		data->pwm_ctrl[nr] = ctrl;
+		if (val == 1)
+			it87_write_gbt_ec_enabled(data, false, dev);
 		data->write(data, data->REG_PWM[nr], ctrl);
 
 		if (has_fanctl_onoff(data) && nr < 3) {
@@ -2039,6 +2443,12 @@ static ssize_t set_pwm(struct device *dev, struct device_attribute *attr,
 		return err;
 
 	it87_update_pwm_ctrl(data, nr);
+
+	if (!(data->pwm_ctrl[nr] & 0x80)) {
+		data->manual_pwms_touched = true;
+		it87_write_gbt_ec_enabled(data, false, dev);
+	}
+
 	if (has_newer_autopwm(data)) {
 		/*
 		 * If we are in automatic mode, the PWM duty cycle register
@@ -3102,6 +3512,45 @@ static const struct attribute_group it87_group_auto_pwm = {
 	.is_visible = it87_auto_pwm_is_visible,
 };
 
+static phys_addr_t it87_find_mmio(int sioaddr, enum chips type)
+{
+	if (sioaddr == REG_2E &&
+			(type == it8688 || type == it8689 || type == it8696)) {
+		u8 reg = superio_inb(sioaddr, IT87_EC_HWM_MIO_REG);
+		if (reg & BIT(5))
+			return 0xf0000000 + ((reg & 0x0f) << 24) +
+				((reg & 0xc0) << 14);
+	} else if (sioaddr == REG_4E && (type == it8790 || type == it8792)) {
+		superio_select(sioaddr, SMFI_LDN);
+		u8 b1 = superio_inb(sioaddr, 0xf5);
+		u8 b2 = superio_inb(sioaddr, 0xf6);
+		return (((b2 << 4) | (b1 >> 4)) << 12) | 0xFF000000;
+	} else if (sioaddr == REG_4E && type == it87952) {
+		superio_select(sioaddr, SMFI_LDN);
+		u8 b1 = superio_inb(sioaddr, 0xf5);
+		u8 b2 = superio_inb(sioaddr, 0xf6);
+		u8 b3 = superio_inb(sioaddr, 0xfc);
+		return (b3 << 24) | (((b2 << 4) | (b1 >> 4)) << 12)
+			| 0xF0000000;
+	}
+
+	return 0;
+}
+
+static bool it87_has_gbt_ec(int sioaddr, enum chips type)
+{
+	if (!dmi_data.gbt || sioaddr != REG_4E ||
+			(type != it8790 && type != it8792 && type != it87952))
+		return false;
+
+	superio_select(sioaddr, SMFI_LDN);
+	u8 smfi_enabled = superio_inb(sioaddr, SMFI_LD_ACTIVE);
+	msleep(1);
+	u8 smfi_enabled_verify = superio_inb(sioaddr, SMFI_LD_ACTIVE);
+
+	return smfi_enabled == smfi_enabled_verify && smfi_enabled > 0;
+}
+
 /*
  * Original explanation:
  * On various Gigabyte AM4 boards (AB350, AX370), the second Super-IO chip
@@ -3125,13 +3574,12 @@ static const struct attribute_group it87_group_auto_pwm = {
  */
 /* SuperIO detection - will change isa_address if a chip is found */
 static int __init it87_find(int sioaddr, unsigned short *address,
-			    phys_addr_t *mmio_address,
-			    struct it87_sio_data *sio_data,
-			    int chip_cnt)
+			    struct it87_sio_data *sio_data, int chip_cnt)
 {
 	const struct it87_devices *config = NULL;
 	phys_addr_t base = 0;
 	char mmio_str[32];
+	char gbt_ec_str[32];
 	u16 chip_type;
 	int err;
 	bool enabled = false;
@@ -3306,24 +3754,24 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 	err = 0;
 	sio_data->revision = superio_inb(sioaddr, DEVREV) & 0x0f;
 
-	if (has_mmio(config) && mmio) {
-		u8 reg;
+	sio_data->gbt_ec = it87_has_gbt_ec(sioaddr, sio_data->type);
+	if ((has_mmio(config) && mmio) || sio_data->gbt_ec)
+		base = it87_find_mmio(sioaddr, sio_data->type);
 
-		reg = superio_inb(sioaddr, IT87_EC_HWM_MIO_REG);
-		if (reg & BIT(5)) {
-			base = 0xf0000000 + ((reg & 0x0f) << 24);
-			base += (reg & 0xc0) << 14;
-		}
-	}
-	*mmio_address = base;
+	sio_data->mmio_addr = base;
+	sio_data->mmio_size = 0x1000;
 
 	mmio_str[0] = '\0';
+	gbt_ec_str[0] = '\0';
 	if (base)
 		snprintf(mmio_str, sizeof(mmio_str), " [MMIO at %pa]", &base);
+	if (sio_data->gbt_ec)
+		snprintf(mmio_str, sizeof(mmio_str), " [with Gigabyte EC]");
 
-	pr_info("Found %s chip at 0x%x%s, revision %d\n",
+
+	pr_info("Found %s chip at 0x%x%s%s, revision %d\n",
 			it87_devices[sio_data->type].model,
-			*address, mmio_str, sio_data->revision);
+			*address, mmio_str, gbt_ec_str, sio_data->revision);
 
 	/* in7 (VSB or VCCH5V) is always internal on some chips */
 	if (has_in7_internal(config))
@@ -3814,12 +4262,12 @@ static int __init it87_find(int sioaddr, unsigned short *address,
 		sio_data->beep_pin = superio_inb(sioaddr,
 						 IT87_SIO_BEEP_PIN_REG) & 0x3f;
 	}
+
 	if (sio_data->beep_pin)
 		pr_info("Beeping is supported\n");
 
 	/* Set values based on DMI matches */
-	if (dmi_data)
-		sio_data->skip_pwm |= dmi_data->skip_pwm;
+	sio_data->skip_pwm |= dmi_data.skip_pwm;
 
 	if (config->smbus_bitmap && !base) {
 		u8 reg;
@@ -3899,7 +4347,7 @@ static void it87_init_regs(struct platform_device *pdev)
 		break;
 	}
 
-	if (data->mmio) {
+	if (data->mmio && mmio && has_mmio(data)) {
 		data->read = it87_mmio_read;
 		data->write = it87_mmio_write;
 	} else if (has_bank_sel(data)) {
@@ -4095,6 +4543,8 @@ static void it87_init_device(struct platform_device *pdev)
 		data->temp_src[3] = data->read(data, IT87_REG_TEMP_SRC2);
 	}
 
+	data->gbt_ec_enabled = it87_read_gbt_ec_enabled(data, &pdev->dev);
+
 	it87_start_monitoring(data);
 }
 
@@ -4152,10 +4602,28 @@ static int it87_check_pwm(struct device *dev)
 	return 1;
 }
 
+static bool it87_test_gbt_ec_mmio(struct it87_data* data, struct device *dev)
+{
+	if (!data->mmio) {
+		dev_err(dev, "Gigabyte EC is not available via MMIO (could not map).\n");
+		return false;
+	}
+
+	u8 val = it87_mmio_read(data, GBT_EC_OFFSET + GBT_EC_ENABLE);
+
+	if (val > 1) {
+		dev_err(dev, "Gigabyte EC enable register read via MMIO is %#04x, which is not a valid value. EC memory cannot be accessed using this method.\n", val);
+		return false;
+	}
+
+	dev_info(dev, "Gigabyte EC is available via MMIO");
+	return true;
+}
+
+
 static int it87_probe(struct platform_device *pdev)
 {
 	struct it87_data *data;
-	struct resource *res;
 	struct device *dev = &pdev->dev;
 	struct it87_sio_data *sio_data = dev_get_platdata(dev);
 	int enable_pwm_interface;
@@ -4166,21 +4634,37 @@ static int it87_probe(struct platform_device *pdev)
 	if (!data)
 		return -ENOMEM;
 
-	res = platform_get_resource(pdev, IORESOURCE_IO, 0);
-	if (res) {
-		if (!devm_request_region(dev, res->start, IT87_EC_EXTENT,
+	struct resource *io = platform_get_resource(pdev, IORESOURCE_IO, 0);
+	if (io) {
+		if (!devm_request_region(dev, io->start, IT87_EC_EXTENT,
 					 DRVNAME)) {
-			dev_err(dev, "Failed to request region %pR\n", res);
+			dev_err(dev, "Failed to request region %pR\n", io);
 			return -EBUSY;
 		}
-	} else {
-		res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-		data->mmio = devm_ioremap_resource(dev, res);
-		if (IS_ERR(data->mmio))
-			return PTR_ERR(data->mmio);
 	}
 
-	data->addr = res->start;
+	struct resource *mem = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (mem) {
+		if ((err = lpc_br_init(&data->lpc_br)) != 0) {
+			dev_err(dev, "Failed to init the LPC bridge: %pe\n",
+				ERR_PTR(err));
+		}
+		data->mmio = devm_ioremap_resource(dev, mem);
+		data->mmio_addr = sio_data->mmio_addr;
+		data->mmio_size = sio_data->mmio_size;
+
+		bool primary = mmio && has_mmio(&it87_devices[sio_data->type]);
+		if (primary && IS_ERR(data->mmio)) {
+			return PTR_ERR(data->mmio);
+		} else if (!primary && sio_data->gbt_ec && IS_ERR(data->mmio)) {
+			dev_err(dev,
+				"Failed to remap MMIO for Gigabyte EC: %pe\n",
+				data->mmio);
+			data->mmio = 0;
+		}
+	}
+
+	data->addr = io->start;
 	data->type = sio_data->type;
 	data->sioaddr = sio_data->sioaddr;
 	data->smbus_bitmap = sio_data->smbus_bitmap;
@@ -4241,6 +4725,10 @@ static int it87_probe(struct platform_device *pdev)
 			data->read(data, IT87_REG_CHIPID) != 0x90) {
 		smbus_enable(data);
 		return -ENODEV;
+	}
+
+	if (sio_data->gbt_ec && it87_test_gbt_ec_mmio(data, dev)) {
+		data->features |= FEAT_GBT_EC_MMIO;
 	}
 
 	/* Check PWM configuration */
@@ -4398,6 +4886,9 @@ static int it87_resume(struct device *dev)
 
 	it87_update_device(dev);
 
+	if (data->manual_pwms_touched)
+		it87_write_gbt_ec_enabled(data, false, dev);
+
 	return 0;
 }
 
@@ -4412,38 +4903,47 @@ static struct platform_driver it87_driver = {
 };
 
 static int __init it87_device_add(int index, unsigned short sio_address,
-				  phys_addr_t mmio_address,
 				  const struct it87_sio_data *sio_data)
 {
 	struct platform_device *pdev;
-	struct resource res = {
-		.name	= DRVNAME,
-	};
+	struct resource resources[2];
+	int n_resources = 0;
 	int err;
 
-	if (mmio_address) {
-		res.start = mmio_address;
-		res.end  = mmio_address + 0x400 - 1;
-		res.flags = IORESOURCE_MEM;
-	} else {
-		res.start = sio_address + IT87_EC_OFFSET;
-		res.end  = sio_address + IT87_EC_OFFSET + IT87_EC_EXTENT - 1;
-		res.flags = IORESOURCE_IO;
+	if (sio_data->mmio_addr) {
+		resources[n_resources++] = (struct resource) {
+			.name = DRVNAME,
+			.start = sio_data->mmio_addr,
+			.end  = sio_data->mmio_addr + sio_data->mmio_size - 1,
+			.flags = IORESOURCE_MEM,
+		};
 	}
 
-	err = acpi_check_resource_conflict(&res);
-	if (err) {
-		if (dmi_data && dmi_data->skip_acpi_res)
-			pr_info("Ignoring expected ACPI resource conflict\n");
-		else if (!ignore_resource_conflict)
-			return err;
+	if (!sio_data->mmio_addr || !mmio ||
+	    !has_mmio(&it87_devices[sio_data->type])) {
+		resources[n_resources++] = (struct resource) {
+			.name = DRVNAME,
+			.start = sio_address + IT87_EC_OFFSET,
+			.end  = sio_address + IT87_EC_OFFSET + IT87_EC_EXTENT - 1,
+			.flags = IORESOURCE_IO,
+		};
+	}
+
+	for (int i = 0; i < n_resources; ++i) {
+		err = acpi_check_resource_conflict(&resources[i]);
+		if (err) {
+			if (dmi_data.skip_acpi_res)
+				pr_info("Ignoring expected ACPI resource conflict\n");
+			else if (!ignore_resource_conflict)
+				return err;
+		}
 	}
 
 	pdev = platform_device_alloc(DRVNAME, sio_address);
 	if (!pdev)
 		return -ENOMEM;
 
-	err = platform_device_add_resources(pdev, &res, 1);
+	err = platform_device_add_resources(pdev, resources, n_resources);
 	if (err) {
 		pr_err("Device resource addition failed (%d)\n", err);
 		goto exit_device_put;
@@ -4473,13 +4973,24 @@ exit_device_put:
 /* callback function for DMI */
 static int it87_dmi_cb(const struct dmi_system_id *dmi_entry)
 {
-	dmi_data = dmi_entry->driver_data;
+	struct it87_dmi_data_change *ch = dmi_entry->driver_data;
+	if (!ch) return 0;
 
-	if (dmi_data && dmi_data->skip_pwm)
-		pr_info("Disabling pwm2 due to hardware constraints\n");
+	if (ch->c_skip_pwm) {
+		dmi_data.skip_pwm = ch->d.skip_pwm;
+		if (ch->d.skip_pwm)
+			pr_info("Disabling pwm2 due to hardware constraints\n");
+	}
+	if (ch->c_skip_acpi_res) {
+		dmi_data.skip_acpi_res = ch->d.skip_acpi_res;
+	}
+	if (ch->c_gbt) {
+		dmi_data.gbt = ch->d.gbt;
+	}
 
-	return 1;
+	return ch->final ? 1 : 0;
 }
+
 
 /*
  * On the Shuttle SN68PT, FAN_CTL2 is apparently not
@@ -4489,8 +5000,10 @@ static int it87_dmi_cb(const struct dmi_system_id *dmi_entry)
  * I use the board name string as the trigger in case
  * the same board is ever used in other systems.
  */
-static struct it87_dmi_data nvidia_fn68pt = {
-	.skip_pwm = BIT(1),
+static struct it87_dmi_data_change nvidia_fn68pt = {
+	.d.skip_pwm = BIT(1),
+	.c_skip_pwm = true,
+	.final = true,
 };
 
 /*
@@ -4504,11 +5017,32 @@ static struct it87_dmi_data nvidia_fn68pt = {
  *     ignore_resource_conflict=1 (it87)
  * but set programatically.
  */
-static struct it87_dmi_data it87_acpi_ignore = {
-	.skip_acpi_res = true,
+static struct it87_dmi_data_change it87_acpi_ignore = {
+	.d.skip_acpi_res = true,
+	.c_skip_acpi_res = true,
+	.final = true,
 };
 
-#define IT87_DMI_MATCH_VND(vendor, name, cb, data) \
+static struct it87_dmi_data_change it87_no_data = {
+	.final = true,
+};
+
+static struct it87_dmi_data_change it87_vnd_gbt = {
+	.d.gbt = true,
+	.c_gbt = true,
+	.final = false,
+};
+
+#define IT87_DMI_MATCH_VND(vendor, cb, data) \
+	{ \
+		.callback = cb, \
+		.matches = { \
+			DMI_EXACT_MATCH(DMI_BOARD_VENDOR, vendor), \
+		}, \
+		.driver_data = data, \
+	}
+
+#define IT87_DMI_MATCH_MB(vendor, name, cb, data) \
 	{ \
 		.callback = cb, \
 		.matches = { \
@@ -4518,122 +5052,128 @@ static struct it87_dmi_data it87_acpi_ignore = {
 		.driver_data = data, \
 	}
 
-#define IT87_DMI_MATCH_GBT(name, cb, data) \
-	IT87_DMI_MATCH_VND("Gigabyte Technology Co., Ltd.", name, cb, data)
+#define GBT_VND "Gigabyte Technology Co., Ltd."
+
+#define IT87_DMI_MATCH_GBT_MB(name, cb, data) \
+	IT87_DMI_MATCH_MB(GBT_VND, name, cb, data)
 
 static const struct dmi_system_id it87_dmi_table[] __initconst = {
-	IT87_DMI_MATCH_GBT("A320M-S2H V2-CF", it87_dmi_cb,
+	IT87_DMI_MATCH_VND(GBT_VND, it87_dmi_cb, &it87_vnd_gbt),
+	IT87_DMI_MATCH_GBT_MB("A320M-S2H V2-CF", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8686E */
-	IT87_DMI_MATCH_GBT("AB350", it87_dmi_cb, NULL),
+	IT87_DMI_MATCH_GBT_MB("AB350", it87_dmi_cb, &it87_no_data),
 		/* ? + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("AX370", it87_dmi_cb, NULL),
+	IT87_DMI_MATCH_GBT_MB("AX370", it87_dmi_cb, &it87_no_data),
 		/* ? + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("Q370M D3H GSM PLUS", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("Q370M D3H GSM PLUS", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8686E */
-	IT87_DMI_MATCH_GBT("A520I AC", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("A520I AC", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E */
-	IT87_DMI_MATCH_GBT("Z97X-Gaming G1", it87_dmi_cb, NULL),
+	IT87_DMI_MATCH_GBT_MB("Z97X-Gaming G1", it87_dmi_cb, &it87_no_data),
 		/* ? + IT8790E */
-	IT87_DMI_MATCH_GBT("TRX40 AORUS XTREME", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("TRX40 AORUS XTREME", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("Z390 AORUS ULTRA-CF", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("Z390 AORUS ULTRA-CF", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X399 DESIGNARE EX-CF", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X399 DESIGNARE EX-CF", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8686E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("B450 AORUS PRO-CF", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("B450 AORUS PRO-CF", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8686E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("Z490 AORUS ELITE AC", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("Z490 AORUS ELITE AC", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E */
-	IT87_DMI_MATCH_GBT("B550 AORUS PRO AC", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("B550 AORUS PRO AC", it87_dmi_cb,
+			   &it87_acpi_ignore),
+		/* IT8688E + IT8792E */
+	IT87_DMI_MATCH_GBT_MB("B550 AORUS PRO", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("B560I AORUS PRO AX", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("B560I AORUS PRO AX", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E */
-	IT87_DMI_MATCH_GBT("X570 AORUS ELITE", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X570 AORUS ELITE", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E */
-	IT87_DMI_MATCH_GBT("X570 AORUS ELITE WIFI", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X570 AORUS ELITE WIFI", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E */
-	IT87_DMI_MATCH_GBT("X570 AORUS MASTER", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X570 AORUS MASTER", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 AORUS PRO", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X570 AORUS PRO", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 AORUS PRO WIFI", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X570 AORUS PRO WIFI", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 AORUS ULTRA", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X570 AORUS ULTRA", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E + IT8792E/IT8795E */
-	IT87_DMI_MATCH_GBT("X570 I AORUS PRO WIFI", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X570 I AORUS PRO WIFI", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8688E */
-	IT87_DMI_MATCH_GBT("X570S AERO G", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X570S AERO G", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E */
-	IT87_DMI_MATCH_GBT("B650M GAMING X AX", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("B650M GAMING X AX", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E */
-	IT87_DMI_MATCH_GBT("B660M DS3H DDR4", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("B660M DS3H DDR4", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E */
-	IT87_DMI_MATCH_GBT("X670 AORUS ELITE AX", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X670 AORUS ELITE AX", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("X670E AORUS MASTER", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X670E AORUS MASTER", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E + IT87922E */
-	IT87_DMI_MATCH_GBT("H610M H DDR4", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("H610M H DDR4", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E */
-	IT87_DMI_MATCH_GBT("H610M S2H V2", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("H610M S2H V2", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E */
-	IT87_DMI_MATCH_GBT("Z690 AORUS PRO DDR4", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("Z690 AORUS PRO DDR4", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("Z690 AORUS PRO", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("Z690 AORUS PRO", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("Z790 AORUS ELITE AX", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("Z790 AORUS ELITE AX", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("Z790 AORUS MASTER", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("Z790 AORUS MASTER", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8689E + IT87952E */
-	IT87_DMI_MATCH_GBT("X870I AORUS PRO ICE", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X870I AORUS PRO ICE", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870 AORUS ELITE WIFI7", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X870 AORUS ELITE WIFI7", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT87952E + IT8696E */
-	IT87_DMI_MATCH_GBT("X870 AORUS ELITE WIFI7 ICE", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X870 AORUS ELITE WIFI7 ICE", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870 GAMING WIFI6", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X870 GAMING WIFI6", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870E AORUS MASTER", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X870E AORUS MASTER", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8696E */
-	IT87_DMI_MATCH_GBT("X870 EAGLE WIFI7", it87_dmi_cb,
+	IT87_DMI_MATCH_GBT_MB("X870 EAGLE WIFI7", it87_dmi_cb,
 			   &it87_acpi_ignore),
 		/* IT8696E */
-	IT87_DMI_MATCH_VND("ASUSTeK COMPUTER INC.", "PRIME B350-PLUS",
-			   it87_dmi_cb, NULL),
+	IT87_DMI_MATCH_MB("ASUSTeK COMPUTER INC.", "PRIME B350-PLUS",
+			   it87_dmi_cb, &it87_no_data),
 		/* IT8655E */
-	IT87_DMI_MATCH_VND("nVIDIA", "FN68PT", it87_dmi_cb, &nvidia_fn68pt),
+	IT87_DMI_MATCH_MB("nVIDIA", "FN68PT", it87_dmi_cb, &nvidia_fn68pt),
 	{ }
 };
 MODULE_DEVICE_TABLE(dmi, it87_dmi_table);
@@ -4643,7 +5183,6 @@ static int __init sm_it87_init(void)
 	int sioaddr[2] = { REG_2E, REG_4E };
 	struct it87_sio_data sio_data;
 	unsigned short isa_address[2];
-	phys_addr_t mmio_address;
 	bool found = false;
 	int i, err;
 
@@ -4658,9 +5197,7 @@ static int __init sm_it87_init(void)
 	for (i = 0; i < ARRAY_SIZE(sioaddr); i++) {
 		memset(&sio_data, 0, sizeof(struct it87_sio_data));
 		isa_address[i] = 0;
-		mmio_address = 0;
-		err = it87_find(sioaddr[i], &isa_address[i], &mmio_address,
-				&sio_data, i);
+		err = it87_find(sioaddr[i], &isa_address[i], &sio_data, i);
 		if (err || isa_address[i] == 0)
 			continue;
 		/*
@@ -4670,8 +5207,7 @@ static int __init sm_it87_init(void)
 		if (i && isa_address[i] == isa_address[0])
 			break;
 
-		err = it87_device_add(i, isa_address[i], mmio_address,
-				      &sio_data);
+		err = it87_device_add(i, isa_address[i], &sio_data);
 		if (err)
 			goto exit_dev_unregister;
 
@@ -4701,9 +5237,16 @@ exit_unregister:
 
 static void __exit sm_it87_exit(void)
 {
-	/* NULL check handled by platform_device_unregister */
-	platform_device_unregister(it87_pdev[1]);
-	platform_device_unregister(it87_pdev[0]);
+	for (int i = 0; i < ARRAY_SIZE(it87_pdev) && it87_pdev[i]; ++i) {
+		struct platform_device *pdev = it87_pdev[i];
+		struct it87_data *data = platform_get_drvdata(pdev);
+
+		it87_write_gbt_ec_enabled(data, true, &pdev->dev);
+		lpc_br_destroy(&data->lpc_br);
+
+		platform_device_unregister(pdev);
+
+	}
 	platform_driver_unregister(&it87_driver);
 }
 
